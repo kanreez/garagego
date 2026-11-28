@@ -5,6 +5,7 @@ export const bg: Record<keyof typeof en, string> = {
   "tabs.find": "Търси",
   "tabs.bookings": "Резервации",
   "tabs.garages": "Гаражи",
+  "tabs.admin": "Админ",
   "tabs.profile": "Профил",
   "sidebar.hostTitle": "Имаш гараж?",
   "sidebar.hostBody": "Отдай го, докато не ти трябва. Ти определяш цената и часовете.",

@@ -5,17 +5,19 @@ import { ComponentProps } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { colors, radius, spacing, typography } from "../constants/theme";
 import { useHasGarages } from "../hooks/useHasGarages";
+import { useIsAdmin } from "../hooks/useIsAdmin";
 import { useT } from "../i18n";
 import { BrandMark } from "./BrandMark";
 import { Button } from "./Button";
 
 type IconName = ComponentProps<typeof Ionicons>["name"];
 
-const ICONS: Record<string, string> = { index: "search", bookings: "key", garages: "home", profile: "person" };
+const ICONS: Record<string, string> = { index: "search", bookings: "key", garages: "home", "admin-tab": "shield-checkmark", profile: "person" };
 
 export function Sidebar({ state, descriptors, emitter, navigateToTab }: BottomTabBarProps) {
   const { t } = useT();
   const hasGarages = useHasGarages();
+  const isAdmin = useIsAdmin();
   return (
     <View style={styles.bar}>
       <View style={styles.brand}>
@@ -25,6 +27,7 @@ export function Sidebar({ state, descriptors, emitter, navigateToTab }: BottomTa
       <View style={styles.nav} accessibilityRole="tablist">
         {state.routes.map((route, i) => {
           if (route.name === "garages" && !hasGarages) return null;
+          if (route.name === "admin-tab" && !isAdmin) return null;
           const focused = state.index === i;
           const { title } = descriptors[route.key].options;
           const icon = ICONS[route.name] ?? "ellipse";

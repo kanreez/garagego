@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Sidebar } from "../../components/Sidebar";
 import { colors, fonts, shadow } from "../../constants/theme";
 import { useHasGarages } from "../../hooks/useHasGarages";
+import { useIsAdmin } from "../../hooks/useIsAdmin";
 import { useIsWide } from "../../hooks/useIsWide";
 import { useT } from "../../i18n";
 
@@ -37,6 +38,7 @@ export default function TabsLayout() {
   const wide = useIsWide();
   const { t } = useT();
   const hasGarages = useHasGarages();
+  const isAdmin = useIsAdmin();
   return (
     <Tabs
       tabBar={wide ? (props) => <Sidebar {...props} /> : undefined}
@@ -76,6 +78,16 @@ export default function TabsLayout() {
           tabPress: (e) => {
             e.preventDefault();
             router.push("/host");
+          },
+        }}
+      />
+      <Tabs.Screen
+        name="admin-tab"
+        options={{ title: t("tabs.admin"), href: isAdmin ? undefined : null, tabBarIcon: ({ focused }) => <TabIcon name="shield-checkmark" focused={focused} /> }}
+        listeners={{
+          tabPress: (e) => {
+            e.preventDefault();
+            router.push("/admin");
           },
         }}
       />
