@@ -1,6 +1,6 @@
 const P = require("./phones");
 
-const ONLINE_MS = 10000;
+const ONLINE_MS = 30000;
 const FOREVER = "876000h";
 const LIVE = ["pending_payment", "paid"];
 

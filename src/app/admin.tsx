@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ScrollView, StyleSheet, Text, View } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Tag } from "../components/Bits";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
@@ -189,9 +190,11 @@ function GarageCard({ garage, onChanged, onDeleted }: { garage: AdminGarage; onC
 function Users() {
   useT();
   const { data, loading, error, reload, setData } = useAsync(adminUsers);
+  const garages = useAsync(adminGarages);
   const [query, setQuery] = useState("");
   if (loading) return <Loading />;
   if (error || !data) return <ErrorState message={error ?? ""} onRetry={reload} />;
+  const allGarages = garages.data ?? [];
   const shown = data.filter((u) => matches(query, u.full_name, u.username, u.email, u.phone));
   return (
     <View style={styles.list}>
@@ -201,16 +204,35 @@ function Users() {
         <UserCard
           key={u.id}
           user={u}
+          garages={allGarages.filter((g) => g.host_id === u.id)}
           onChanged={(next) => setData(data.map((x) => (x.id === next.id ? next : x)))}
-          onDeleted={() => setData(data.filter((x) => x.id !== u.id))}
+          onDeleted={() => {
+            setData(data.filter((x) => x.id !== u.id));
+            garages.setData(allGarages.filter((g) => g.host_id !== u.id));
+          }}
+          onGarageChanged={(next) => garages.setData(allGarages.map((g) => (g.id === next.id ? next : g)))}
+          onGarageDeleted={(id) => {
+            garages.setData(allGarages.filter((g) => g.id !== id));
+            setData(data.map((x) => (x.id === u.id ? { ...x, garages: x.garages - 1 } : x)));
+          }}
         />
       ))}
     </View>
   );
 }
 
-function UserCard({ user, onChanged, onDeleted }: { user: AdminUser; onChanged: (u: AdminUser) => void; onDeleted: () => void }) {
+type UserCardProps = {
+  user: AdminUser;
+  garages: AdminGarage[];
+  onChanged: (u: AdminUser) => void;
+  onDeleted: () => void;
+  onGarageChanged: (g: AdminGarage) => void;
+  onGarageDeleted: (id: string) => void;
+};
+
+function UserCard({ user, garages, onChanged, onDeleted, onGarageChanged, onGarageDeleted }: UserCardProps) {
   useT();
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [typed, setTyped] = useState("");
@@ -222,6 +244,7 @@ function UserCard({ user, onChanged, onDeleted }: { user: AdminUser; onChanged: 
       setBusy(true);
       await adminSetBlocked(user.id, !user.blocked);
       onChanged({ ...user, blocked: !user.blocked });
+      if (!user.blocked) for (const g of garages) if (!g.hidden) onGarageChanged({ ...g, hidden: true });
       notify(t(user.blocked ? "admin.userUnblocked" : "admin.userBlocked", { name }));
     } catch (e: any) {
       notify(e.message, "error");
@@ -244,14 +267,36 @@ function UserCard({ user, onChanged, onDeleted }: { user: AdminUser; onChanged: 
 
   return (
     <Card style={styles.item}>
-      <Text style={styles.itemTitle}>{name}</Text>
-      {user.username ? <Text style={styles.handle}>@{user.username}</Text> : null}
-      <Text style={styles.body} selectable>
-        {[user.email, user.phone].filter(Boolean).join(" · ")}
-      </Text>
-      <Text style={styles.caption}>
-        {t("admin.joined", { date: formatDate(user.created_at) })} · {t("admin.garagesOf", { n: user.garages })}
-      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        accessibilityHint={t(open ? "admin.hideGarages" : "admin.showGarages")}
+        onPress={() => setOpen(!open)}
+        style={({ pressed }) => [styles.userHead, pressed && { opacity: 0.7 }]}
+      >
+        <View style={{ flex: 1, gap: spacing.xs }}>
+          <Text style={styles.itemTitle}>{name}</Text>
+          {user.username ? <Text style={styles.handle}>@{user.username}</Text> : null}
+          <Text style={styles.body} selectable>
+            {[user.email, user.phone].filter(Boolean).join(" · ")}
+          </Text>
+          <Text style={styles.caption}>
+            {t("admin.joined", { date: formatDate(user.created_at) })} · {t("admin.garagesOf", { n: user.garages })}
+          </Text>
+        </View>
+        <Ionicons name={open ? "chevron-up" : "chevron-down"} size={20} color={colors.textMuted} />
+      </Pressable>
+      {open ? (
+        <View style={styles.userGarages}>
+          {garages.length ? (
+            garages.map((g) => (
+              <GarageCard key={g.id} garage={g} onChanged={onGarageChanged} onDeleted={() => onGarageDeleted(g.id)} />
+            ))
+          ) : (
+            <Text style={styles.caption}>{t("admin.noUserGarages")}</Text>
+          )}
+        </View>
+      ) : null}
       <View style={styles.tags}>
         {user.admin ? <Tag label={t("admin.adminTag")} icon="shield-checkmark" bg={colors.accentSoft} /> : null}
         {user.blocked ? <Tag label={t("admin.blocked")} icon="ban" bg={colors.errorSoft} color={colors.errorText} /> : null}
@@ -417,4 +462,6 @@ const styles = StyleSheet.create({
   confirm: { gap: spacing.sm, marginTop: spacing.xs, padding: spacing.md, borderRadius: radius.md, backgroundColor: colors.errorSoft },
   reviewHead: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   device: { flexDirection: "row", alignItems: "center", gap: spacing.md },
+  userHead: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  userGarages: { gap: spacing.sm, marginTop: spacing.sm, paddingTop: spacing.sm, borderTopWidth: 1, borderTopColor: colors.border },
 });

@@ -20,7 +20,7 @@ import { Earnings, Garage } from "../../types/garage";
 import { summarizeAvailability } from "../../utils/availability";
 import { formatCents, formatDuration } from "../../utils/booking";
 
-const ONLINE_MS = 10000;
+const ONLINE_MS = 30000;
 const PLATFORM_FEE_RATE = 0.15;
 
 export default function HostGarages() {
