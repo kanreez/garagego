@@ -1,5 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
-import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { ReactNode, useCallback, useEffect, useState } from "react";
 import { Animated, StyleSheet, Text } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { colors, radius, shadow, spacing, typography } from "../constants/theme";
@@ -9,11 +9,6 @@ type ToastState = { message: string; type: ToastType; key: number } | null;
 
 let showRef: ((message: string, type?: ToastType) => void) | null = null;
 
-/**
- * Show a short message at the top of the screen. Works on web and phones
- * (unlike Alert.alert, which does nothing on web). Callable from anywhere:
- *   notify("Saved")            notify(e.message, "error")
- */
 export function notify(message: string, type: ToastType = "success") {
   if (showRef) showRef(message, type);
   else console.log(`[notify:${type}]`, message);
@@ -27,7 +22,7 @@ const icons: Record<ToastType, React.ComponentProps<typeof Ionicons>["name"]> = 
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toast, setToast] = useState<ToastState>(null);
-  const anim = useRef(new Animated.Value(0)).current;
+  const [anim] = useState(() => new Animated.Value(0));
   const insets = useSafeAreaInsets();
 
   const show = useCallback((message: string, type: ToastType = "success") => {

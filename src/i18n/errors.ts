@@ -1,7 +1,5 @@
 import { t, TKey } from "./index";
 
-// The server and Supabase answer in English. Known messages are translated here, where they
-// arrive (services/api.ts, AuthContext); anything unknown is shown as it came.
 const EXACT: Record<string, TKey> = {
   "Wrong username, email or password": "err.badLogin",
   "Invalid login credentials": "err.badLogin",
@@ -21,6 +19,15 @@ const EXACT: Record<string, TKey> = {
   "Don't put two dots or underscores in a row": "err.usernameDoubles",
   "Search is unavailable right now. Try again in a moment.": "err.searchDown",
   "Garage not found": "err.garageNotFound",
+  "This account is blocked": "err.blocked",
+  "User is banned": "err.blocked",
+  "Admins only": "err.adminsOnly",
+  "User not found": "err.userNotFound",
+  "Review not found": "err.reviewNotFound",
+  "Type the username exactly to confirm": "err.confirmUsername",
+  "Admins can't block or delete themselves or other admins": "err.adminTarget",
+  "This garage has a booking that hasn't ended. It is hidden now; delete it after the booking ends.": "err.adminGarageBusy",
+  "This person has a booking that hasn't ended. Block them now and delete them after it ends.": "err.adminUserBusy",
   "This garage isn't taking bookings right now": "err.garageHidden",
   "This garage still has bookings that haven't ended. Hide it now and delete it after the last one.": "err.deleteHasBookings",
   "city must be one of the listed cities": "err.cityUnknown",
@@ -58,6 +65,15 @@ const EXACT: Record<string, TKey> = {
   "Your card was declined.": "err.cardDeclined",
   "Insufficient funds.": "err.insufficientFunds",
   "Confirm the payment in your bank app.": "err.confirmInBank",
+  "This isn't your booking": "err.notYourBooking",
+  "This isn't your payment": "err.notYourPayment",
+  "Invalid dates": "err.invalidDates",
+  "Missing query": "err.missingQuery",
+  "Enter a valid phone number, e.g. +359 88 123 4567": "err.phoneInvalid",
+  "pick at least one day the garage is free, or make it free any time": "err.pickFreeDay",
+  "availability must be a list of weekly hours": "err.availabilityInvalid",
+  "availability can have one window per day": "err.availabilityInvalid",
+  "each availability window needs a day 0-6 and whole hours with start before end": "err.availabilityInvalid",
   "Missing token": "err.signedOut",
   "Invalid token": "err.signedOut",
   "Network request failed": "err.offline",
@@ -78,5 +94,7 @@ export function translateError(message: string): string {
     const m = message.match(re);
     if (m) return make(m);
   }
+  const looksLikeHtml = message.includes("<") && /<\/?[a-z!]/i.test(message);
+  if (!message.trim() || looksLikeHtml || message.length > 160) return t("err.generic");
   return message;
 }

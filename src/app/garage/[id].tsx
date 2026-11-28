@@ -7,7 +7,9 @@ import { SectionTitle } from "../../components/Bits";
 import { Button } from "../../components/Button";
 import { Card } from "../../components/Card";
 import { ChipRow } from "../../components/Chip";
+import { DoorTile } from "../../components/DoorTile";
 import { Header } from "../../components/Header";
+import { CallHost } from "../../components/HostPhone";
 import { AppMap } from "../../components/map/AppMap";
 import { PaySheet } from "../../components/PaySheet";
 import { ScreenWrapper } from "../../components/ScreenWrapper";
@@ -16,13 +18,13 @@ import { ErrorState, Loading } from "../../components/StateViews";
 import { StepTracker } from "../../components/StepTracker";
 import { notify } from "../../components/Toast";
 import { placeLabel, SIZE_META } from "../../constants/garages";
-import { colors, radius, shadow, spacing, typography } from "../../constants/theme";
+import { colors, radius, shadow, spacing, typography, doorPaint } from "../../constants/theme";
 import { useAsync } from "../../hooks/useAsync";
 import { useIsWide } from "../../hooks/useIsWide";
 import { useT } from "../../i18n";
 import { createBooking, getGarage } from "../../services/garages";
 import { cancelBooking } from "../../services/payments";
-import { BookingMode, BusySlot, Checkout, Garage, RatingSummary, Review } from "../../types/garage";
+import { BookingMode, BusySlot, Checkout, Garage, HostPhone, RatingSummary, Review } from "../../types/garage";
 import {
   addDays,
   addHours,
@@ -45,10 +47,8 @@ import { timeAgo } from "../../utils/time";
 
 type IconName = ComponentProps<typeof Ionicons>["name"];
 
-
 const DAYS_AHEAD = 14;
 
-// Screen 2: the garage, a time picker, the total, and Confirm. The AI never books: this tap does.
 export default function Book() {
   const { id, from, to } = useLocalSearchParams<{ id: string; from?: string; to?: string }>();
   const { t } = useT();
@@ -70,10 +70,9 @@ export default function Book() {
       </ScreenWrapper>
     );
   }
-  return <BookForm garage={data.garage} busy={data.busy} reviews={data.reviews ?? []} from={from} to={to} />;
+  return <BookForm garage={data.garage} hostPhone={data.host_phone ?? null} busy={data.busy} reviews={data.reviews ?? []} from={from} to={to} />;
 }
 
-// Where the picker starts: the time the AI understood if there was one, else from this hour
 function initialPick(from?: string, to?: string) {
   const minStart = startOfHour(new Date());
   const f = from ? new Date(from) : null;
@@ -95,7 +94,7 @@ function initialPick(from?: string, to?: string) {
   return { mode: "hour" as BookingMode, day: startOfDay(minStart), startHour: minStart.getHours(), hours: 2, days: 1 };
 }
 
-function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: BusySlot[]; reviews: Review[]; from?: string; to?: string }) {
+function BookForm({ garage, hostPhone, busy, reviews, from, to }: { garage: Garage; hostPhone: HostPhone | null; busy: BusySlot[]; reviews: Review[]; from?: string; to?: string }) {
   const { t, tn } = useT();
   const modes = [
     { value: "hour", label: t("book.byHour") },
@@ -113,11 +112,10 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
 
   const now = new Date();
   const minStart = startOfHour(now);
-  // The current hour starts now, to the minute: someone may have just left early
   const nowMinute = startOfMinute(now);
   const isToday = startOfDay(now).getTime() === day.getTime();
   const firstHour = isToday ? minStart.getHours() : 0;
-  const hour = Math.max(startHour, firstHour); // a day change can leave the old hour in the past
+  const hour = Math.max(startHour, firstHour);
 
   let start: Date;
   let end: Date;
@@ -127,7 +125,7 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
     if (isToday && hour === firstHour) start = nowMinute;
     end = addHours(start, hours);
   } else {
-    start = isToday ? nowMinute : day; // today's day booking starts now, not at midnight
+    start = isToday ? nowMinute : day;
     end = addDays(day, days);
   }
   const total = priceFor(garage, start, end, mode);
@@ -135,7 +133,6 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
   const outsideHours = !isAvailable(garage, start, end);
   const dayOptions = Array.from({ length: DAYS_AHEAD }, (_, i) => addDays(startOfDay(now), i));
 
-  // Confirm creates the booking unpaid (slot held 10 min) and opens the pay sheet
   const confirm = async () => {
     try {
       setSaving(true);
@@ -153,7 +150,6 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
     router.replace("/bookings");
   };
 
-  // Backed out of paying: free the slot now instead of holding it for 10 minutes
   const closeSheet = () => {
     if (checkout) cancelBooking(checkout.booking_id).catch(() => {});
     setCheckout(null);
@@ -170,13 +166,11 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
   const details = (
     <>
       <View style={styles.hero}>
-        <Text style={styles.heroTitle}>{garage.title}</Text>
-        <Text style={styles.heroBody}>{garage.address ? `${garage.address}, ${placeLabel(garage)}` : placeLabel(garage)}</Text>
-        <View style={styles.access}>
-          {app ? <View style={styles.bayLine} /> : null}
-          <Text style={[styles.accessText, app && { color: colors.cta }]}>
-            {app ? t("book.accessApp") : t("book.accessManual")}
-          </Text>
+        <DoorTile garageId={garage.id} size={garage.size} width={76} height={88} />
+        <View style={styles.heroText}>
+          <Text style={styles.heroTitle}>{garage.title}</Text>
+          <Text style={styles.heroBody}>{garage.address ? `${garage.address}, ${placeLabel(garage)}` : placeLabel(garage)}</Text>
+          <Text style={[styles.accessText, app && styles.accessApp]}>{app ? t("book.accessApp") : t("book.accessManual")}</Text>
         </View>
       </View>
 
@@ -188,13 +182,18 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
         <Fact label={t("book.perHour")} value={formatMoney(garage.price_hour)} figure />
         <Fact label={t("book.perDay")} value={formatMoney(garage.price_day)} figure />
         <Fact label={t("book.free")} value={summarizeAvailability(garage.availability)} />
+        {hostPhone ? (
+          <View style={styles.fact}>
+            <Text style={styles.factLabel}>{t("phone.host")}</Text>
+            {hostPhone.number ? <CallHost number={hostPhone.number} /> : <Text style={[styles.meta, { flex: 1 }]}>{t("phone.hiddenUntilPaid")}</Text>}
+          </View>
+        ) : null}
       </View>
       {garage.description ? <Text style={styles.description}>{garage.description}</Text> : null}
       <Button title={t("book.directions")} icon="navigate" variant="secondary" size="sm" onPress={() => openDirections(garage)} style={{ alignSelf: "flex-start", marginTop: spacing.md }} />
 
       {spot ? (
-        // A still preview: where it is at a glance; Directions opens Google Maps for the route
-        <AppMap center={spot} zoom={16} picked={spot} interactive={false} style={styles.map} />
+        <AppMap center={spot} zoom={16} picked={spot} pickedPaint={doorPaint(garage.id)} interactive={false} style={styles.map} />
       ) : null}
 
       <Reviews rating={garage.rating} reviews={reviews} />
@@ -210,7 +209,7 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.days}>
         {dayOptions.map((d) => {
           const selected = d.getTime() === day.getTime();
-          const [top, bottom] = formatDay(d, now).split(/ (?=\d)/); // "Sat" / "31 Oct", or "Today"
+          const [top, bottom] = formatDay(d, now).split(/ (?=\d)/);
           return (
             <Pressable
               key={d.toISOString()}
@@ -299,7 +298,6 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
     </>
   );
 
-  // "2 h × €3 = €6", from the server's numbers once the booking exists
   const breakdown = checkout
     ? `${checkout.unit === "hour" ? t("duration.h", { h: checkout.units }) : tn("duration.days", checkout.units)} × ${formatCents(checkout.unit_price_cents)} = ${formatCents(checkout.amount_cents)}`
     : "";
@@ -322,7 +320,6 @@ function BookForm({ garage, busy, reviews, from, to }: { garage: Garage; busy: B
       <StepTracker active={1} />
 
       {wide ? (
-        // PC: garage details on the left, the booking panel beside them
         <View style={styles.columns}>
           <View style={styles.detailsColumn}>{details}</View>
           <View style={[styles.bookingPanel, stickyOnWeb]}>{booking}</View>
@@ -347,7 +344,6 @@ function Fact({ label, value, figure }: { label: string; value: string; figure?:
   );
 }
 
-// What renters who parked here said: the average large, then each review as a flat row
 function Reviews({ rating, reviews }: { rating?: RatingSummary; reviews: Review[] }) {
   const { t, tn } = useT();
   return (
@@ -358,9 +354,7 @@ function Reviews({ rating, reviews }: { rating?: RatingSummary; reviews: Review[
           <Text style={styles.ratingFigure}>{rating.average.toFixed(1)}</Text>
           <View style={{ gap: 4 }}>
             <Stars value={rating.average} size={16} />
-            <Text style={styles.factLabel}>
-              {tn("reviews.fromRenters", rating.count)}
-            </Text>
+            <Text style={styles.meta}>{tn("reviews.fromRenters", rating.count)}</Text>
           </View>
         </View>
       ) : (
@@ -371,7 +365,7 @@ function Reviews({ rating, reviews }: { rating?: RatingSummary; reviews: Review[
           <View style={styles.reviewHead}>
             <Stars value={r.rating} size={13} />
             <Text style={styles.reviewAuthor}>{r.author_name}</Text>
-            <Text style={styles.factLabel}>{timeAgo(r.created_at)}</Text>
+            <Text style={styles.meta}>{timeAgo(r.created_at)}</Text>
           </View>
           {r.comment ? <Text style={styles.reviewText}>{r.comment}</Text> : null}
         </View>
@@ -417,14 +411,12 @@ function StepButton({ icon, label, onPress, disabled }: { icon: IconName; label:
   );
 }
 
-// position: sticky only exists on web; react-native-web passes it through
 const stickyOnWeb = (Platform.OS === "web" ? { position: "sticky", top: spacing.lg } : null) as ViewStyle | null;
 
 const styles = StyleSheet.create({
   columns: { flexDirection: "row", alignItems: "flex-start", gap: spacing.xl },
   map: { height: 200, marginTop: spacing.md },
   detailsColumn: { flex: 1, minWidth: 0 },
-  // "When?" opens with its own top margin, so the panel needs no top padding
   bookingPanel: {
     width: 460,
     paddingHorizontal: spacing.lg,
@@ -434,13 +426,12 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     backgroundColor: colors.surface,
   },
-  hero: { gap: spacing.xs, marginBottom: spacing.lg },
+  hero: { flexDirection: "row", alignItems: "flex-start", gap: spacing.md, marginBottom: spacing.lg },
+  heroText: { flex: 1, gap: spacing.xs },
   heroTitle: { ...typography.h1, color: colors.ink },
   heroBody: { ...typography.body, color: colors.textMuted },
-  access: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: spacing.sm },
-  // The same painted bay line as the list rows
-  bayLine: { width: 2, alignSelf: "stretch", borderRadius: 1, backgroundColor: colors.cta },
-  accessText: { ...typography.label, color: colors.textMuted, flex: 1 },
+  accessText: { ...typography.label, color: colors.textMuted, marginTop: spacing.xs },
+  accessApp: { color: colors.accentDeep },
   photo: { height: 200, borderRadius: radius.xl, backgroundColor: colors.sand, marginBottom: spacing.md },
   facts: { borderTopWidth: 1, borderTopColor: colors.border },
   fact: { flexDirection: "row", alignItems: "baseline", gap: spacing.md, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border },
@@ -448,6 +439,7 @@ const styles = StyleSheet.create({
   factLabel: { ...typography.label, color: colors.textMuted, width: 84 },
   factValue: { ...typography.h3, color: colors.ink, flex: 1 },
   factFigure: { ...typography.figureSm },
+  meta: { ...typography.caption, color: colors.textMuted },
   ratingHead: { flexDirection: "row", alignItems: "center", gap: spacing.md, marginBottom: spacing.sm },
   ratingFigure: { ...typography.figure, color: colors.ink },
   review: { gap: 6, paddingVertical: 12, borderTopWidth: 1, borderTopColor: colors.border },

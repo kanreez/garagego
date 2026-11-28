@@ -1,22 +1,23 @@
+import { Oswald_700Bold } from "@expo-google-fonts/oswald";
 import {
-  Overpass_400Regular,
-  Overpass_500Medium,
-  Overpass_600SemiBold,
-  Overpass_700Bold,
-  Overpass_800ExtraBold,
+  Rubik_400Regular,
+  Rubik_500Medium,
+  Rubik_600SemiBold,
+  Rubik_700Bold,
+  Rubik_800ExtraBold,
   useFonts,
-} from "@expo-google-fonts/overpass";
+} from "@expo-google-fonts/rubik";
 import { Stack, useRouter, useSegments } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
 import { useEffect } from "react";
 import { ActivityIndicator, View } from "react-native";
+import { PhoneGate } from "../components/PhoneGate";
 import { ToastProvider } from "../components/Toast";
 import { colors } from "../constants/theme";
 import { AuthProvider, useAuth } from "../context/AuthContext";
 import { LanguageProvider } from "../i18n";
 
-// Keep the splash screen up until the fonts are ready
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
 function RootNavigator() {
@@ -29,7 +30,7 @@ function RootNavigator() {
     const inAuthGroup = segments[0] === "(auth)";
     if (!user && !inAuthGroup) router.replace("/login");
     else if (user && inAuthGroup) router.replace("/");
-  }, [user, loading, segments]);
+  }, [user, loading, segments, router]);
 
   if (loading) {
     return (
@@ -40,38 +41,41 @@ function RootNavigator() {
   }
 
   return (
-    <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}>
-      <Stack.Screen name="(tabs)" />
-      <Stack.Screen name="(auth)" />
-      <Stack.Screen name="garage/[id]" />
-      <Stack.Screen name="host/index" />
-      <Stack.Screen name="host/new" />
-      <Stack.Screen name="settings" />
-    </Stack>
+    <PhoneGate>
+      <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}>
+        <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="(auth)" />
+        <Stack.Screen name="garage/[id]" />
+        <Stack.Screen name="host/index" />
+        <Stack.Screen name="host/new" />
+        <Stack.Screen name="settings" />
+        <Stack.Screen name="admin" />
+      </Stack>
+    </PhoneGate>
   );
 }
 
 export default function RootLayout() {
   const [fontsLoaded, fontError] = useFonts({
-    Overpass_400Regular,
-    Overpass_500Medium,
-    Overpass_600SemiBold,
-    Overpass_700Bold,
-    Overpass_800ExtraBold,
+    Rubik_400Regular,
+    Rubik_500Medium,
+    Rubik_600SemiBold,
+    Rubik_700Bold,
+    Rubik_800ExtraBold,
+    Oswald_700Bold,
   });
 
   useEffect(() => {
     if (fontsLoaded || fontError) SplashScreen.hideAsync().catch(() => {});
   }, [fontsLoaded, fontError]);
 
-  // If the fonts fail to load, the app still starts with the system font
   if (!fontsLoaded && !fontError) return null;
 
   return (
     <LanguageProvider>
       <AuthProvider>
         <ToastProvider>
-          <StatusBar style="light" />
+          <StatusBar style="dark" />
           <RootNavigator />
         </ToastProvider>
       </AuthProvider>

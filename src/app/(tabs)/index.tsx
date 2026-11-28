@@ -1,7 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View, ViewStyle } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View, ViewStyle } from "react-native";
 import { Headline, SectionTitle } from "../../components/Bits";
 import { BrandMark } from "../../components/BrandMark";
 import { Button } from "../../components/Button";
@@ -26,7 +26,6 @@ import { Garage, SearchResult } from "../../types/garage";
 import { formatMoney, formatRange } from "../../utils/booking";
 import { Coords, distanceKm, getCurrentLocation } from "../../utils/location";
 
-// Screen 1: ask in plain language, see matching garages nearby
 export default function Find() {
   const { t } = useT();
   const [query, setQuery] = useState("");
@@ -39,7 +38,6 @@ export default function Find() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const all = useAsync(listGarages);
 
-  // Location is optional: without it the list keeps the server's order
   useEffect(() => {
     getCurrentLocation().then(setMe).catch(() => {});
   }, []);
@@ -51,10 +49,9 @@ export default function Find() {
     try {
       setSearching(true);
       const r = await searchGarages(q);
-      // Not a garage search: keep the normal list and suggest something that is
       if (r.off_topic) {
         setResult(null);
-        setHint(t("find.offTopic")); // the same fixed hint the server sends, in the app's language
+        setHint(t("find.offTopic"));
       } else {
         setHint(null);
         setResult(r);
@@ -66,7 +63,6 @@ export default function Find() {
     }
   };
 
-  // Distance from the area the renter asked about, else from where they are
   const origin = result?.center ?? me;
   const sortByDistance = (list: Garage[]) =>
     list
@@ -84,14 +80,12 @@ export default function Find() {
 
   const shown = result ? sortByDistance(result.garages) : sortByDistance(all.data ?? []);
 
-  // Map view: the same garages as the list, as price pins
   const pins: MapPin[] = shown.flatMap(({ garage: g }) =>
     g.latitude != null && g.longitude != null
       ? [{ id: g.id, latitude: g.latitude, longitude: g.longitude, label: t("find.pinPrice", { price: formatMoney(g.price_hour) }) }]
       : []
   );
   const selected = shown.find((s) => s.garage.id === selectedId) ?? null;
-  // The searched area, else the middle of the pins (your own location may be far from any garage)
   const mapCenter: Coords =
     result?.center ??
     (pins.length
@@ -110,7 +104,7 @@ export default function Find() {
           <IconButton icon="time-outline" label={t("profile.bookings")} onPress={() => router.navigate("/bookings")} />
         </View>
       )}
-      <Headline title={t("find.headline")} subline={t("find.subline")} />
+      <Headline title={t("find.headline")} subline={wide ? t("find.subline") : undefined} />
 
       <Card style={styles.ask}>
         <Input
@@ -120,9 +114,9 @@ export default function Find() {
           multiline
           maxLength={300}
           accessibilityLabel={t("find.askLabel")}
-          style={{ minHeight: 84 }}
+          style={{ minHeight: wide ? 84 : 56 }}
         />
-        <View style={styles.examples}>
+        <ScrollView horizontal={!wide} showsHorizontalScrollIndicator={false} contentContainerStyle={[styles.examples, !wide && styles.examplesRowContent]} style={wide ? undefined : styles.examplesRow}>
           {exampleQueries().map((q) => (
             <Pressable
               key={q}
@@ -136,15 +130,17 @@ export default function Find() {
               </Text>
             </Pressable>
           ))}
-        </View>
-        <Button
-          title={t("find.submit")}
-          icon="search"
-          variant="accent"
-          loading={searching}
-          disabled={!query.trim()}
-          onPress={() => search()}
-        />
+        </ScrollView>
+        {wide || query.trim() || searching ? (
+          <Button
+            title={t("find.submit")}
+            icon="search"
+            variant="accent"
+            loading={searching}
+            disabled={!query.trim()}
+            onPress={() => search()}
+          />
+        ) : null}
       </Card>
 
       {hint ? (
@@ -218,7 +214,6 @@ export default function Find() {
     <ScreenWrapper scroll refreshing={all.refreshing} onRefresh={all.refresh}>
       <StepTracker active={0} />
       {wide ? (
-        // PC: the ask panel stays in view on the left while the results scroll on the right
         <View style={styles.columns}>
           <View style={[styles.askColumn, stickyOnWeb]}>{ask}</View>
           <View style={styles.resultsColumn}>{results}</View>
@@ -233,10 +228,8 @@ export default function Find() {
   );
 }
 
-// position: sticky only exists on web; react-native-web passes it through
 const stickyOnWeb = (Platform.OS === "web" ? { position: "sticky", top: spacing.lg } : null) as ViewStyle | null;
 
-// One understood filter, set like a Bulgarian number plate: white strip, blue band on the left
 function Plate({ label }: { label: string }) {
   return (
     <View style={styles.plate}>
@@ -248,7 +241,6 @@ function Plate({ label }: { label: string }) {
   );
 }
 
-// Shows what the AI took from the request, so the renter can trust (or fix) the search
 function Understood({ result, onClear }: { result: SearchResult; onClear: () => void }) {
   const { t } = useT();
   const f = result.filters;
@@ -282,11 +274,15 @@ function Understood({ result, onClear }: { result: SearchResult; onClear: () => 
   );
 }
 
+const EU_PLATE_BLUE = "#1F3FA6";
+
 const styles = StyleSheet.create({
   eyebrowMuted: { ...typography.eyebrow, color: colors.textMuted },
-  topRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: spacing.lg },
-  ask: { gap: spacing.md, padding: spacing.md, marginTop: spacing.lg, borderRadius: radius.xl },
+  topRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: spacing.md },
+  ask: { gap: 12, padding: spacing.md, marginTop: spacing.md, borderRadius: radius.xl },
   examples: { gap: 6 },
+  examplesRow: { marginHorizontal: -spacing.md, flexGrow: 0 },
+  examplesRowContent: { paddingHorizontal: spacing.md },
   example: {
     alignSelf: "flex-start",
     maxWidth: "100%",
@@ -312,14 +308,13 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     backgroundColor: colors.plate,
   },
-  plateBand: { width: 10, backgroundColor: colors.accent },
-  plateText: { ...typography.label, color: colors.onInk, paddingHorizontal: 10, alignSelf: "center", flexShrink: 1, ...typography.tabular },
+  plateBand: { width: 10, backgroundColor: EU_PLATE_BLUE },
+  plateText: { ...typography.label, color: colors.ink, paddingHorizontal: 10, alignSelf: "center", flexShrink: 1, ...typography.tabular },
   caption: { ...typography.caption, color: colors.textMuted },
-  resultsHead: { flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", gap: spacing.md },
+  resultsHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-end", justifyContent: "space-between", columnGap: spacing.md },
   viewToggle: { flexDirection: "row", gap: 6, marginBottom: spacing.sm },
   mapHint: { ...typography.caption, color: colors.textMuted, marginTop: spacing.sm },
   columns: { flexDirection: "row", alignItems: "flex-start", gap: spacing.xl },
   askColumn: { width: 420 },
-  // The first SectionTitle's top margin would push the list below the ask panel's top edge
   resultsColumn: { flex: 1, minWidth: 0, marginTop: -spacing.xl },
 });

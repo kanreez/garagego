@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { router } from "expo-router";
-import { ComponentProps, useEffect, useState } from "react";
+import { ComponentProps, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Avatar } from "../../components/Avatar";
 import { IconTile, SectionTitle } from "../../components/Bits";
@@ -15,6 +15,7 @@ import { colors, radius, spacing, typography } from "../../constants/theme";
 import { useAuth } from "../../context/AuthContext";
 import { useAsync } from "../../hooks/useAsync";
 import { useT } from "../../i18n";
+import { getMe } from "../../services/account";
 import { supabase } from "../../services/supabase";
 import { getProfile, ProfileUpdate, updateProfile } from "../../services/userService";
 
@@ -26,14 +27,13 @@ export default function Profile() {
     [user?.id]
   );
 
-  const [fullName, setFullName] = useState("");
+  const me = useAsync(() => (user ? getMe() : Promise.resolve(null)), [user?.id]);
+  const isAdmin = !!me.data?.is_admin;
+
+  const [draftName, setFullName] = useState<string | null>(null);
+  const fullName = draftName ?? profile?.full_name ?? user?.user_metadata?.full_name ?? "";
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    setFullName(profile?.full_name ?? user?.user_metadata?.full_name ?? "");
-  }, [profile, user]);
-
-  // Saves to the profiles table and to the login's metadata
   const persist = async (updates: ProfileUpdate) => {
     if (!user) return;
     const saved = await updateProfile(user.id, updates);
@@ -44,7 +44,6 @@ export default function Profile() {
   const save = async () => {
     try {
       setSaving(true);
-      // The username is changed in Settings, where the server checks nobody else has it
       await persist({ full_name: fullName.trim() || null });
       notify(t("profile.saved"));
     } catch (e: any) {
@@ -87,6 +86,9 @@ export default function Profile() {
         <SettingRow icon="settings" label={t("profile.settings")} hint={t("profile.settingsHint")} onPress={() => router.push("/settings")} />
         <SettingRow icon="home" label={t("profile.garages")} hint={t("profile.garagesHint")} onPress={() => router.push("/host")} divider />
         <SettingRow icon="key" label={t("profile.bookings")} onPress={() => router.navigate("/bookings")} divider />
+        {isAdmin ? (
+          <SettingRow icon="shield-checkmark" label={t("profile.admin")} hint={t("profile.adminHint")} onPress={() => router.push("/admin")} divider />
+        ) : null}
       </Card>
 
       {loading ? (

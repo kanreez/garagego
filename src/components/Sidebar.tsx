@@ -4,18 +4,20 @@ import type { BottomTabBarProps } from "expo-router/tabs";
 import { ComponentProps } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { colors, radius, spacing, typography } from "../constants/theme";
+import { useHasGarages } from "../hooks/useHasGarages";
+import { useIsAdmin } from "../hooks/useIsAdmin";
 import { useT } from "../i18n";
 import { BrandMark } from "./BrandMark";
 import { Button } from "./Button";
 
 type IconName = ComponentProps<typeof Ionicons>["name"];
 
-// Same icons as the phone tab bar in src/app/(tabs)/_layout.tsx
-const ICONS: Record<string, string> = { index: "search", bookings: "key", profile: "person" };
+const ICONS: Record<string, string> = { index: "search", bookings: "key", garages: "home", "admin-tab": "shield-checkmark", profile: "person" };
 
-// PC layout: replaces the floating bottom tab bar with a left-hand sidebar
 export function Sidebar({ state, descriptors, emitter, navigateToTab }: BottomTabBarProps) {
   const { t } = useT();
+  const hasGarages = useHasGarages();
+  const isAdmin = useIsAdmin();
   return (
     <View style={styles.bar}>
       <View style={styles.brand}>
@@ -24,10 +26,11 @@ export function Sidebar({ state, descriptors, emitter, navigateToTab }: BottomTa
 
       <View style={styles.nav} accessibilityRole="tablist">
         {state.routes.map((route, i) => {
+          if (route.name === "garages" && !hasGarages) return null;
+          if (route.name === "admin-tab" && !isAdmin) return null;
           const focused = state.index === i;
           const { title } = descriptors[route.key].options;
           const icon = ICONS[route.name] ?? "ellipse";
-          // Same as the default tab bar: let screens intercept the press, then switch tab
           const onPress = () => {
             const event = emitter.emit({ type: "tabPress", target: route.key, canPreventDefault: true });
             if (!focused && !event.defaultPrevented) navigateToTab(route.key);
@@ -55,11 +58,13 @@ export function Sidebar({ state, descriptors, emitter, navigateToTab }: BottomTa
         })}
       </View>
 
-      <View style={styles.host}>
-        <Text style={styles.hostTitle}>{t("sidebar.hostTitle")}</Text>
-        <Text style={styles.hostBody}>{t("sidebar.hostBody")}</Text>
-        <Button title={t("sidebar.hostCta")} icon="add" size="sm" variant="secondary" onPress={() => router.push("/host")} />
-      </View>
+      {hasGarages ? null : (
+        <View style={styles.host}>
+          <Text style={styles.hostTitle}>{t("sidebar.hostTitle")}</Text>
+          <Text style={styles.hostBody}>{t("sidebar.hostBody")}</Text>
+          <Button title={t("sidebar.hostCta")} icon="add" size="sm" variant="secondary" onPress={() => router.push("/host")} />
+        </View>
+      )}
     </View>
   );
 }
@@ -87,7 +92,7 @@ const styles = StyleSheet.create({
   itemOn: { backgroundColor: colors.accent },
   itemHover: { backgroundColor: colors.sand },
   label: { ...typography.label, fontSize: 15, color: colors.textMuted },
-  host: { gap: spacing.sm, padding: spacing.md, borderRadius: radius.lg, backgroundColor: colors.accentSoft },
+  host: { gap: spacing.sm, padding: spacing.md, borderRadius: radius.lg, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
   hostTitle: { ...typography.h3, color: colors.ink },
   hostBody: { ...typography.caption, color: colors.textMuted, marginBottom: spacing.xs },
 });

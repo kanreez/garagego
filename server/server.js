@@ -1,7 +1,5 @@
-const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
-// Load server/.env no matter which folder the server is started from
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 const express = require("express");
 const cors = require("cors");
@@ -10,6 +8,8 @@ const { askAnthropic } = require("./anthropic");
 const G = require("./garages");
 const { createRepo } = require("./repo");
 const U = require("./usernames");
+const P = require("./phones");
+const A = require("./admin");
 const geo = require("./geocode");
 const photos = require("./photos");
 const { createPaymentProvider, PaymentError } = require("./payments/provider");
@@ -25,7 +25,7 @@ if (!process.env.OPENAI_API_KEY && !process.env.GEMINI_API_KEY && !process.env.A
 }
 
 const app = express();
-app.set("trust proxy", true); // behind Kuso's ingress: req.protocol is https, not http
+app.set("trust proxy", true);
 const PORT = process.env.PORT || 3000;
 
 const supabase = createClient(
@@ -36,8 +36,6 @@ const supabase = createClient(
 const repo = createRepo(supabase);
 const usernames = U.createUsernames(supabase);
 
-// A throwaway client for signing users in or up. Never sign in on the shared `supabase` client:
-// it would swap the service role for that user's session and every later query would run as them.
 const authClient = () =>
   createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
@@ -45,30 +43,26 @@ const authClient = () =>
 const payments = createPaymentProvider(repo);
 const photoStore = photos.createPhotoStore(supabase);
 
-// Photos arrive as base64 JSON, too big for the default 100 kB body limit. That route reads its
-// own body, after the login check.
 const PHOTO_PATH = "/api/uploads/garage-photo";
 const jsonBody = express.json();
 const photoBody = express.json({ limit: "8mb" });
 
 app.use(cors());
 app.use((req, res, next) => (req.path === PHOTO_PATH ? next() : jsonBody(req, res, next)));
-// Photos saved here when Supabase Storage can't be used (see photos.js). Only images ever land here.
 app.use("/uploads", express.static(photos.UPLOADS_DIR, { index: false, maxAge: "365d", setHeaders: (res) => res.set("X-Content-Type-Options", "nosniff") }));
 
-// Verifies the Supabase access token sent by the app
 async function requireAuth(req, res, next) {
   const token = req.headers.authorization?.replace("Bearer ", "");
   if (!token) return res.status(401).json({ error: "Missing token" });
 
   const { data, error } = await supabase.auth.getUser(token);
   if (error || !data.user) return res.status(401).json({ error: "Invalid token" });
+  if (A.isBlocked(data.user)) return res.status(403).json({ error: "This account is blocked" });
 
   req.user = data.user;
   next();
 }
 
-// Verifies the ESP32's secret: it only ever sees commands for its own garage
 async function requireDevice(req, res, next) {
   try {
     const garage = await repo.getGarageByDeviceKey(req.headers["x-device-key"]);
@@ -81,12 +75,11 @@ async function requireDevice(req, res, next) {
   }
 }
 
-// Wraps a route so thrown errors become a 500 with the message (a PaymentError keeps its own status)
+const safeMessage = (m) => (typeof m === "string" && m.length <= 160 && !/[<>]/.test(m) ? m : "Something went wrong. Please try again.");
 const route = (fn) => (req, res) =>
-  fn(req, res).catch((err) => res.status(err instanceof PaymentError ? err.status : 500).json({ error: err.message }));
+  fn(req, res).catch((err) => res.status(err instanceof PaymentError ? err.status : 500).json({ error: err instanceof PaymentError ? err.message : safeMessage(err.message) }));
 
 app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
-// Without a web build next to it, "/" answers like the health check (see WEB_DIR below)
 if (!fs.existsSync(path.join(__dirname, "..", "dist", "index.html"))) app.get("/", (_req, res) => res.json({ status: "ok" }));
 
 app.get("/api/me", requireAuth, async (req, res) => {
@@ -97,15 +90,38 @@ app.get("/api/me", requireAuth, async (req, res) => {
     .maybeSingle();
 
   if (error) return res.status(500).json({ error: error.message });
-  res.json({ user: { id: req.user.id, email: req.user.email }, profile: data });
+  res.json({ user: { id: req.user.id, email: req.user.email }, profile: data, phone: P.phoneOf(req.user), is_admin: A.isAdmin(req.user) });
 });
 
-// ==========================================
-// Accounts: log in with a username or email, sign up with a picked username, change it later
-// ==========================================
+app.put("/api/me/phone", requireAuth, route(async (req, res) => {
+  const { metadata, error } = P.phoneMetadata(req.body);
+  if (error) return res.status(400).json({ error });
+  const { error: e } = await supabase.auth.admin.updateUserById(req.user.id, { app_metadata: { ...req.user.app_metadata, ...metadata } });
+  if (e) throw new Error(e.message);
+  hostUsers.delete(req.user.id);
+  res.json({ phone: { number: metadata.phone, public: metadata.phone_public } });
+}));
+
+const HOST_CACHE_MS = 60000;
+const hostUsers = new Map();
+async function hostUser(id) {
+  const hit = hostUsers.get(id);
+  if (hit && Date.now() - hit.at < HOST_CACHE_MS) return hit.user;
+  const { data } = await supabase.auth.admin.getUserById(id).catch(() => ({ data: null }));
+  const user = data?.user ?? null;
+  hostUsers.set(id, { user, at: Date.now() });
+  return user;
+}
+
+async function hostPhoneFor(garage, viewerId, paidHere) {
+  const phone = P.phoneOf(await hostUser(garage.host_id));
+  if (!phone) return null;
+  if (phone.public || garage.host_id === viewerId || paidHere) return phone;
+  return { number: null, public: false, hidden: true };
+}
+
 const sessionTokens = (session) => ({ access_token: session.access_token, refresh_token: session.refresh_token });
 
-// Slows down password guessing: at most LOGIN_ATTEMPTS tries per identifier and address per window
 const LOGIN_ATTEMPTS = 8;
 const LOGIN_WINDOW_MS = 10 * 60000;
 const loginTries = new Map();
@@ -117,9 +133,6 @@ function tooManyTries(key) {
   return recent.length > LOGIN_ATTEMPTS;
 }
 
-// Body: { identifier: username or email, password } -> { access_token, refresh_token }.
-// The app sets that session itself. The same message for every failure, so it never reveals
-// whether a username exists or which email is behind it.
 const BAD_LOGIN = "Wrong username, email or password";
 app.post("/api/auth/login", route(async (req, res) => {
   const identifier = String(req.body?.identifier ?? "").trim();
@@ -131,7 +144,7 @@ app.post("/api/auth/login", route(async (req, res) => {
 
   let email = identifier;
   if (!identifier.includes("@")) {
-    const id = await usernames.idFor(identifier);
+    const id = await usernames.idFor(U.transliterate(identifier));
     const user = id ? (await supabase.auth.admin.getUserById(id)).data?.user : null;
     if (!user?.email) return res.status(401).json({ error: BAD_LOGIN });
     email = user.email;
@@ -147,9 +160,6 @@ app.post("/api/auth/login", route(async (req, res) => {
 const NAME_MAX = 40;
 const cleanName = (v) => String(v ?? "").trim().replace(/\s+/g, " ").slice(0, NAME_MAX);
 
-// Body: { first_name, last_name, email, password }. Creates the account, then picks a free
-// username from the name ("Ivan Petrov" -> ivan.petrov, ivan.petrov2...). Returns the session
-// when email confirmation is off, or { needs_confirmation: true }.
 app.post("/api/auth/signup", route(async (req, res) => {
   const first = cleanName(req.body?.first_name);
   const last = cleanName(req.body?.last_name);
@@ -157,18 +167,19 @@ app.post("/api/auth/signup", route(async (req, res) => {
   const password = String(req.body?.password ?? "");
   if (!first || !last) return res.status(400).json({ error: "Enter your first and last name" });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: "Enter a valid email" });
+  const phone = P.phoneMetadata(req.body);
+  if (phone.error) return res.status(400).json({ error: phone.error });
   if (password.length < 6) return res.status(400).json({ error: "Use at least 6 characters for the password" });
 
   const fullName = `${first} ${last}`;
   const { data, error } = await authClient().auth.signUp({ email, password, options: { data: { full_name: fullName } } });
   if (error) return res.status(400).json({ error: error.message });
-  // Supabase hides an existing account by returning a user with no identities
   if (!data.user || data.user.identities?.length === 0) {
     return res.status(409).json({ error: "An account with this email already exists. Log in instead." });
   }
+  const { error: phoneError } = await supabase.auth.admin.updateUserById(data.user.id, { app_metadata: { ...data.user.app_metadata, ...phone.metadata } });
+  if (phoneError) throw new Error(phoneError.message);
 
-  // The database trigger has made the profile row; give it the name and a free username.
-  // Two sign-ups can race for the same one, so retry when the unique index says it's gone.
   const base = U.baseFromName(first, last);
   let username = null;
   for (let attempt = 0; attempt < 3 && !username; attempt++) {
@@ -184,7 +195,6 @@ app.post("/api/auth/signup", route(async (req, res) => {
   });
 }));
 
-// ?name= -> { available, problem } for the live check in Settings
 app.get("/api/usernames/check", requireAuth, route(async (req, res) => {
   const name = String(req.query.name ?? "").trim().toLowerCase();
   const problem = U.usernameProblem(name);
@@ -193,7 +203,6 @@ app.get("/api/usernames/check", requireAuth, route(async (req, res) => {
   res.json({ available, problem: available ? null : "That username is taken" });
 }));
 
-// Body: { username } -> { username }. Saved lowercase; ignoring case, nobody else may have it.
 app.put("/api/me/username", requireAuth, route(async (req, res) => {
   const name = String(req.body?.username ?? "").trim().toLowerCase();
   const problem = U.usernameProblem(name);
@@ -205,33 +214,25 @@ app.put("/api/me/username", requireAuth, route(async (req, res) => {
   res.json({ username: name });
 }));
 
-// ==========================================
-// AI: Claude, then Gemini Flash-Lite, then Gemini, then OpenAI, each only if its key is set
-// ==========================================
-// The app never talks to a model directly. The only AI feature is the garage search, and its
-// answer is always parsed and validated into filters before anything reaches the user, so a
-// prompt-injected model can't put its own text in front of anyone.
-const AI_PROVIDER = (process.env.AI_PROVIDER || "anthropic").toLowerCase(); // tried first
+const AI_PROVIDER = (process.env.AI_PROVIDER || "anthropic").toLowerCase();
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-5.4-mini";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
-// Fast and plenty for turning a request into filters; the full Flash models can take over 15 s
-// when busy. "gemini-flash-lite-latest" is an alias Google keeps pointing at the current Lite.
-const GEMINI_LITE_MODEL = process.env.GEMINI_LITE_MODEL || "gemini-flash-lite-latest";
-// Optional second Gemini model, tried when the main one is overloaded
+const GEMINI_LITE_MODEL = process.env.GEMINI_LITE_MODEL || "gemini-3.5-flash-lite";
+const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL;
 const MODEL_BY_PROVIDER = {
   anthropic: process.env.ANTHROPIC_MODEL || "claude-haiku-5-5",
   "gemini-lite": GEMINI_LITE_MODEL,
   gemini: GEMINI_MODEL,
   openai: OPENAI_MODEL,
+  groq: GROQ_MODEL,
 };
-const KEY_BY_PROVIDER = { anthropic: "ANTHROPIC_API_KEY", "gemini-lite": "GEMINI_API_KEY", gemini: "GEMINI_API_KEY", openai: "OPENAI_API_KEY" };
-const AI_TIMEOUT_MS = 15000; // per provider, so a hanging one falls through to the next quickly
+const KEY_BY_PROVIDER = { anthropic: "ANTHROPIC_API_KEY", "gemini-lite": "GEMINI_API_KEY", gemini: "GEMINI_API_KEY", openai: "OPENAI_API_KEY", groq: "GROQ_API_KEY" };
+const AI_TIMEOUT_MS = 8000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isTemporary = (status) => status === 503 || status === 429 || status === 502;
 
-// Calls fn again while the provider says it's busy
 async function withRetries(attempts, fn) {
   let result;
   for (const { arg, wait } of attempts) {
@@ -243,35 +244,36 @@ async function withRetries(attempts, fn) {
   return result;
 }
 
-async function askOpenAI({ prompt, system, json, schema }) {
-  if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is missing in server/.env");
-  const messages = [
-    ...(system || json
-      ? [{ role: "system", content: [system, json ? "Respond only with valid JSON." : "", schema ? `JSON shape: ${JSON.stringify(schema)}` : ""].filter(Boolean).join("\n") }]
-      : []),
-    { role: "user", content: prompt },
-  ];
-  const r = await withRetries(
-    [{ arg: OPENAI_MODEL, wait: 0 }, { arg: OPENAI_MODEL, wait: 800 }],
-    async (model) => {
-      const response = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-        body: JSON.stringify({
-          model,
-          messages,
-          ...(json ? { response_format: { type: "json_object" } } : {}),
-        }),
-        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
-      });
-      return { status: response.status, ok: response.ok, data: await response.json() };
-    }
-  );
-  if (!r.ok) return { status: r.status, error: r.data.error?.message || "AI request failed" };
-  const message = r.data.choices?.[0]?.message;
-  if (message?.refusal) return { refused: true };
-  return { reply: message?.content || "" };
+function chatCompletions({ url, keyName, model, retry = true }) {
+  return async ({ prompt, system, json, schema }) => {
+    if (!process.env[keyName]) throw new Error(`${keyName} is missing in server/.env`);
+    const messages = [
+      ...(system || json
+        ? [{ role: "system", content: [system, json ? "Respond only with valid JSON." : "", schema ? `JSON shape: ${JSON.stringify(schema)}` : ""].filter(Boolean).join("\n") }]
+        : []),
+      { role: "user", content: prompt },
+    ];
+    const r = await withRetries(
+      retry ? [{ arg: model, wait: 0 }, { arg: model, wait: 800 }] : [{ arg: model, wait: 0 }],
+      async (m) => {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env[keyName]}` },
+          body: JSON.stringify({ model: m, messages, ...(json ? { response_format: { type: "json_object" } } : {}) }),
+          signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+        });
+        return { status: response.status, ok: response.ok, data: await response.json() };
+      }
+    );
+    if (!r.ok) return { status: r.status, error: r.data.error?.message || "AI request failed" };
+    const message = r.data.choices?.[0]?.message;
+    if (message?.refusal) return { refused: true };
+    return { reply: message?.content || "" };
+  };
 }
+
+const askOpenAI = chatCompletions({ url: "https://api.openai.com/v1/chat/completions", keyName: "OPENAI_API_KEY", model: OPENAI_MODEL });
+const askGroq = chatCompletions({ url: "https://api.groq.com/openai/v1/chat/completions", keyName: "GROQ_API_KEY", model: GROQ_MODEL, retry: false });
 
 async function askGemini({ prompt, system, json, schema, model: mainModel = GEMINI_MODEL }) {
   if (!process.env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY is missing in server/.env");
@@ -297,7 +299,6 @@ async function askGemini({ prompt, system, json, schema, model: mainModel = GEMI
     }
   );
   if (!r.ok) return { status: r.status, error: r.data.error?.message || "AI request failed" };
-  // Blocked by Gemini's safety filters: an answer ("not something to search for"), not a failure
   const candidate = r.data.candidates?.[0];
   if (r.data.promptFeedback?.blockReason || candidate?.finishReason === "SAFETY") return { refused: true };
   return { reply: candidate?.content?.parts?.[0]?.text || "" };
@@ -308,9 +309,9 @@ const PROVIDERS = {
   "gemini-lite": (opts) => askGemini({ ...opts, model: GEMINI_LITE_MODEL }),
   gemini: askGemini,
   openai: askOpenAI,
+  groq: askGroq,
 };
-// AI_PROVIDER first, then the rest in this order; providers without a key are skipped
-const AI_CHAIN = [AI_PROVIDER, "anthropic", "gemini-lite", "gemini", "openai"]
+const AI_CHAIN = ["gemini-lite", "groq", AI_PROVIDER, "anthropic", "gemini", "openai"]
   .filter((p, i, all) => PROVIDERS[p] && all.indexOf(p) === i)
   .filter((p) => process.env[KEY_BY_PROVIDER[p]]);
 console.log(
@@ -319,14 +320,11 @@ console.log(
     : "AI: no provider has a key. Add ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENAI_API_KEY to server/.env."
 );
 
-// Asks each provider in turn until one gives an answer that `accept` turns into a value
-// (accept returns undefined for an unusable answer, which moves on to the next provider).
-// Returns { value, provider } | { refused: true, provider } | { error }.
 async function askWithFallback(opts, accept) {
   const failures = [];
   for (const name of AI_CHAIN) {
     try {
-      const r = await PROVIDERS[name](opts);
+      const r = await PROVIDERS[name]({ timeoutMs: AI_TIMEOUT_MS, ...opts });
       if (r.refused) return { refused: true, provider: name };
       if (r.error) {
         failures.push(`${name}: ${r.error}`);
@@ -355,18 +353,12 @@ const parseJson = (text) => {
   }
 };
 
-// ==========================================
-// Garages
-// ==========================================
-const deviceLastSeen = new Map(); // garage id -> ISO time of the device's last poll
+const deviceLastSeen = new Map();
 
-// Busy slots for a garage (start/end only, no renter details)
 const busySlots = (bookings) => bookings.map((b) => ({ starts_at: b.starts_at, ends_at: b.ends_at }));
 
-// ---------- reviews ----------
 const NO_RATING = { average: null, count: 0 };
 
-// What anyone may see of a review: no renter or booking ids
 const publicReview = (r) => ({
   id: r.id,
   rating: r.rating,
@@ -376,7 +368,6 @@ const publicReview = (r) => ({
   updated_at: r.updated_at,
 });
 
-// "Maria Ivanova" -> "Maria I."; never the email
 function shortName(user, profile) {
   const full = String(profile?.full_name || user.user_metadata?.full_name || "").trim();
   if (!full) return "A renter";
@@ -390,7 +381,6 @@ app.get("/api/garages", requireAuth, route(async (_req, res) => {
   res.json({ garages: garages.filter((g) => !g.hidden).map((g) => ({ ...G.publicGarage(g), rating: ratings.get(g.id) ?? NO_RATING })) });
 }));
 
-// The host's own garages, including the device key to flash onto the ESP32
 app.get("/api/garages/mine", requireAuth, route(async (req, res) => {
   const garages = await repo.listGaragesByHost(req.user.id);
   res.json({ garages: garages.map((g) => ({ ...g, device_last_seen: deviceLastSeen.get(g.id) ?? null })) });
@@ -405,21 +395,19 @@ app.get("/api/garages/:id", requireAuth, route(async (req, res) => {
     repo.listReviewsForGarage(garage.id),
     repo.ratingSummaries(),
   ]);
+  const paidHere = bookings.some((b) => b.renter_id === req.user.id && b.status === "paid");
   res.json({
     garage: { ...(isHost ? garage : G.publicGarage(garage)), rating: ratings.get(garage.id) ?? NO_RATING },
+    host_phone: await hostPhoneFor(garage, req.user.id, paidHere),
     busy: busySlots(bookings.filter((b) => new Date(b.ends_at) > new Date())),
     reviews: reviews.map(publicReview),
   });
 }));
 
-// A column a later SQL file adds is missing: tell the host which file to run
 const migrationNeeded = (file) => `The database needs an update first: run supabase/${file} in Supabase`;
-const MIGRATION_NEEDED = migrationNeeded("garage-visibility.sql"); // hidden, deleted_at, left_early_at
+const MIGRATION_NEEDED = migrationNeeded("garage-visibility.sql");
 const missingColumn = (e) => /column/i.test(e?.message ?? "") && /schema cache|does not exist/i.test(e.message);
 
-// Host listing body -> { fields } ready to store, or { error }. Used by create and edit.
-// city: one of G.CITIES (older app builds send none: Sofia). area: the Sofia district, or in other
-// cities an optional free-text district; blank means the city's name.
 function garageFields(b = {}) {
   const errors = [];
   const title = String(b.title ?? "").trim();
@@ -463,7 +451,6 @@ function garageFields(b = {}) {
   };
 }
 
-// Host side: list a garage. The server creates its device key.
 app.post("/api/garages", requireAuth, route(async (req, res) => {
   const { fields, error } = garageFields(req.body);
   if (error) return res.status(400).json({ error });
@@ -472,7 +459,6 @@ app.post("/api/garages", requireAuth, route(async (req, res) => {
   res.status(201).json({ garage });
 }));
 
-// Host side: edit your own listing (prices, location, specs, free hours). Existing bookings stay.
 app.patch("/api/garages/:id", requireAuth, route(async (req, res) => {
   const garage = await repo.getGarage(req.params.id);
   if (!garage) return res.status(404).json({ error: "Garage not found" });
@@ -484,8 +470,6 @@ app.patch("/api/garages/:id", requireAuth, route(async (req, res) => {
   res.json({ garage: saved });
 }));
 
-// Before supabase/cities.sql adds the city column, a Sofia garage still saves (without it);
-// any other city returns null so the caller can say which SQL to run
 async function saveWithCity(fields, save) {
   try {
     return await save(fields);
@@ -497,13 +481,9 @@ async function saveWithCity(fields, save) {
   }
 }
 
-// ==========================================
-// Address lookup for the listing form (OpenStreetMap Nominatim, see geocode.js)
-// ==========================================
 const geoLang = (v) => (v === "en" ? "en" : "bg");
 const finiteOrNull = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 
-// ?q=<address>&city=<city name>&lang=bg|en -> { results: [{ label, address, district, city, latitude, longitude }], unavailable? }
 app.get("/api/geo/search", requireAuth, route(async (req, res) => {
   const q = String(req.query.q ?? "").replace(/\s+/g, " ").trim();
   if (q.length < 3 || q.length > 160) return res.status(400).json({ error: "Type 3 to 160 characters of the address" });
@@ -511,7 +491,6 @@ app.get("/api/geo/search", requireAuth, route(async (req, res) => {
   res.json(await geo.searchAddress({ q, city: String(req.query.city), lang: geoLang(req.query.lang) }));
 }));
 
-// ?lat=&lng=&lang=bg|en -> { result: {...} | null, unavailable? }
 app.get("/api/geo/reverse", requireAuth, route(async (req, res) => {
   const lat = finiteOrNull(req.query.lat);
   const lng = finiteOrNull(req.query.lng);
@@ -532,8 +511,6 @@ async function ownGarage(req, res) {
   return garage;
 }
 
-// Host hides the listing (gone from search, no new bookings) or shows it again. Bookings
-// already made stay, and their renters can still open the door.
 app.put("/api/garages/:id/visibility", requireAuth, route(async (req, res) => {
   const garage = await ownGarage(req, res);
   if (!garage) return;
@@ -547,8 +524,6 @@ app.put("/api/garages/:id/visibility", requireAuth, route(async (req, res) => {
   }
 }));
 
-// Host deletes the listing for good. Not while someone holds time in it that hasn't ended:
-// hide it instead and delete it after the last booking. The door's device key stops working.
 app.delete("/api/garages/:id", requireAuth, route(async (req, res) => {
   const garage = await ownGarage(req, res);
   if (!garage) return;
@@ -570,9 +545,9 @@ app.delete("/api/garages/:id", requireAuth, route(async (req, res) => {
   res.json({ deleted: true });
 }));
 
-// Plain-language search -> AI filters -> matching garages
-// Body: { query, now_local: "YYYY-MM-DDTHH:mm", tz_offset: Date#getTimezoneOffset(), time_zone?: "Europe/Sofia" }
-const searchCache = new Map(); // same question in the same hour -> same filters, no second AI call
+const searchCache = new Map();
+
+const NO_FILTERS = { on_topic: true, city: null, area: null, from: null, to: null, vehicle_size: null, covered: null, wants: null, terms: [] };
 
 app.post("/api/garages/search", requireAuth, route(async (req, res) => {
   const query = G.sanitizeQuery(req.body?.query);
@@ -582,20 +557,42 @@ app.post("/api/garages/search", requireAuth, route(async (req, res) => {
   if (!query) return res.status(400).json({ error: "Missing query" });
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(nowLocal)) return res.status(400).json({ error: "now_local must look like 2026-10-24T16:30" });
 
+  const [garages, bookings, ratings] = await Promise.all([repo.listGarages(), repo.listAllLiveBookings(), repo.ratingSummaries()]);
+  const visible = garages.filter((g) => !g.hidden);
+  const reply = (filters, found, extra = {}) =>
+    res.json({
+      filters,
+      from_utc: null,
+      to_utc: null,
+      center: null,
+      wants_checked: false,
+      ...extra,
+      garages: found.map((g) => ({ ...G.publicGarage(g), rating: ratings.get(g.id) ?? NO_RATING })),
+    });
+
+  const named = G.titleMatches(query, visible);
+  if (named.length) {
+    const first = named[0];
+    const center = first.latitude != null ? { latitude: first.latitude, longitude: first.longitude } : null;
+    return reply({ ...NO_FILTERS, wants: query }, named, { center, wants_checked: true });
+  }
+
   const cacheKey = `${query.toLowerCase()}|${nowLocal.slice(0, 13)}`;
   let filters = searchCache.get(cacheKey);
   if (!filters) {
     const result = await askWithFallback(
       { prompt: G.buildSearchPrompt(query, nowLocal), system: G.SEARCH_SYSTEM, json: true, schema: G.SEARCH_SCHEMA },
-      (reply) => G.cleanFilters(parseJson(reply))
+      (r) => G.cleanFilters(parseJson(r))
     );
-    if (result.error) return res.status(503).json({ error: result.error });
-    // A model refusing the request means it isn't a garage search either
-    filters = result.refused ? G.cleanFilters({ on_topic: false }) : result.value;
-    searchCache.set(cacheKey, filters);
+    if (result.error) {
+      filters = { ...NO_FILTERS, city: G.cityInText(query) };
+    } else {
+      filters = result.refused ? G.cleanFilters({ on_topic: false }) : result.value;
+      if (searchCache.size > 500) searchCache.clear();
+      searchCache.set(cacheKey, filters);
+    }
   }
 
-  // Not about garages, parking or cars: no AI text, just the same fixed hint every time
   if (!filters.on_topic) {
     return res.json({ off_topic: true, hint: G.OFF_TOPIC_HINT, filters, from_utc: null, to_utc: null, center: null, garages: [] });
   }
@@ -604,68 +601,37 @@ app.post("/api/garages/search", requireAuth, route(async (req, res) => {
   let toUtc = G.localToUtc(filters.to, tzOffset, timeZone);
   if (!fromUtc || !toUtc || new Date(toUtc) <= new Date(fromUtc)) fromUtc = toUtc = null;
 
-  const [garages, bookings, ratings] = await Promise.all([repo.listGarages(), repo.listAllLiveBookings(), repo.ratingSummaries()]);
-  const matches = garages.filter(
+  const matches = visible.filter(
     (g) =>
-      !g.hidden &&
       (!filters.city || (g.city ?? G.DEFAULT_CITY) === filters.city) &&
       G.fits(g.size, filters.vehicle_size) &&
       (filters.covered !== true || g.covered) &&
       (!fromUtc || G.isAvailable(g, fromUtc, toUtc)) &&
       (!fromUtc || !bookings.some((b) => b.garage_id === g.id && G.overlaps(b.starts_at, b.ends_at, fromUtc, toUtc)))
   );
-  // Sort and frame around the area asked for, else the city
   const area = G.AREAS.find((a) => a.name === filters.area) ?? G.cityByName(filters.city);
 
-  // "with an EV charger", "on Shipka street"...: keep the garages whose own text says so
   let found = matches;
   let wantsChecked = false;
-  if (filters.wants && matches.length) {
-    const ids = await matchListings(filters.wants, matches);
-    if (ids) {
-      found = ids.map((id) => matches.find((g) => g.id === id));
+  if (filters.wants) {
+    const hits = G.matchTerms([...filters.terms, filters.wants], matches);
+    if (hits) {
+      found = hits;
       wantsChecked = true;
     }
   }
 
-  res.json({
-    filters,
+  reply(filters, found, {
     from_utc: fromUtc,
     to_utc: toUtc,
     center: area ? { latitude: area.latitude, longitude: area.longitude } : null,
-    wants_checked: wantsChecked, // false: the check couldn't run, so these only match the other filters
-    garages: found.map((g) => ({ ...G.publicGarage(g), rating: ratings.get(g.id) ?? NO_RATING })),
+    wants_checked: wantsChecked,
   });
 }));
 
-// The garages (of `candidates`) whose title, description or address has what the renter wants,
-// best first. Null if the AI couldn't answer: the search then just skips this step.
-const matchCache = new Map(); // wants + the listings' text -> ids
-async function matchListings(wants, candidates) {
-  const listed = candidates.slice(0, G.MAX_LISTINGS);
-  const prompt = G.buildMatchPrompt(wants, listed);
-  const key = crypto.createHash("sha256").update(prompt).digest("hex");
-  if (matchCache.has(key)) return matchCache.get(key);
-  const result = await askWithFallback(
-    { prompt, system: G.MATCH_SYSTEM, json: true, schema: G.MATCH_SCHEMA },
-    (reply) => G.cleanMatch(parseJson(reply), listed.map((g) => g.id))
-  );
-  if (result.error) return null;
-  const ids = result.refused ? [] : result.value;
-  if (matchCache.size > 500) matchCache.clear();
-  matchCache.set(key, ids);
-  return ids;
-}
-
-// ==========================================
-// Bookings
-// ==========================================
 const MAX_BOOKING_DAYS = 31;
-const HOLD_MS = 10 * 60000; // an unpaid booking holds its slot this long
+const HOLD_MS = 10 * 60000;
 
-// Body: { garage_id, starts_at, ends_at, mode: "hour" | "day" }. The AI never books: only this tap does.
-// Creates the booking unpaid plus its payment; the app then opens the pay sheet. Any amount the
-// app sends is ignored: the price comes from the garage's prices (payments/pricing.js).
 app.post("/api/bookings", requireAuth, route(async (req, res) => {
   const { garage_id, starts_at, ends_at, mode } = req.body || {};
   const garage = await repo.getGarage(garage_id);
@@ -677,7 +643,6 @@ app.post("/api/bookings", requireAuth, route(async (req, res) => {
   const end = new Date(ends_at);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return res.status(400).json({ error: "Invalid dates" });
   if (end <= start) return res.status(400).json({ error: "The end must be after the start" });
-  // A booking may start within the current hour (the app sends the current minute), not earlier
   if (start < new Date(Date.now() - G.HOUR_MS)) return res.status(400).json({ error: "That time has already passed" });
   if (end - start > MAX_BOOKING_DAYS * 24 * G.HOUR_MS) return res.status(400).json({ error: `Bookings can be at most ${MAX_BOOKING_DAYS} days` });
 
@@ -704,7 +669,6 @@ app.post("/api/bookings", requireAuth, route(async (req, res) => {
       expires_at: new Date(Date.now() + HOLD_MS).toISOString(),
     });
   } catch (err) {
-    // Two taps raced for the same slot: the database's overlap constraint stopped the second
     if (/bookings_no_overlap|exclusion/i.test(err.message)) {
       return res.status(409).json({ error: "Someone already booked part of that time. Pick another slot." });
     }
@@ -732,7 +696,6 @@ app.post("/api/bookings", requireAuth, route(async (req, res) => {
   });
 }));
 
-// What the renter sees of a payment: never the card beyond its last 4 digits
 const paymentSummary = (p) =>
   p && {
     id: p.id,
@@ -745,25 +708,25 @@ const paymentSummary = (p) =>
   };
 
 app.get("/api/bookings/mine", requireAuth, route(async (req, res) => {
-  // Deleted garages too: past tickets keep their garage's name
   const [bookings, garages] = await Promise.all([repo.listBookingsByRenter(req.user.id), repo.listGarages({ includeDeleted: true })]);
   const ids = bookings.map((b) => b.id);
   const [pays, reviews] = await Promise.all([repo.listPaymentsForBookings(ids), repo.listReviewsForBookings(ids)]);
   const byId = new Map(garages.map((g) => [g.id, G.publicGarage(g)]));
   const payByBooking = new Map(pays.map((p) => [p.booking_id, p]));
   const reviewByBooking = new Map(reviews.map((r) => [r.booking_id, publicReview(r)]));
+  const hostIds = [...new Set(bookings.filter((b) => b.status === "paid").map((b) => byId.get(b.garage_id)?.host_id).filter(Boolean))];
+  const hostPhones = new Map(await Promise.all(hostIds.map(async (id) => [id, P.phoneOf(await hostUser(id))?.number ?? null])));
   res.json({
     bookings: bookings.map((b) => ({
       ...b,
       garage: byId.get(b.garage_id) ?? null,
+      host_phone: b.status === "paid" ? hostPhones.get(byId.get(b.garage_id)?.host_id) ?? null : null,
       payment: paymentSummary(payByBooking.get(b.id)) ?? null,
       review: reviewByBooking.get(b.id) ?? null,
     })),
   });
 }));
 
-// Renter reviews a stay: { rating: 1-5, comment? }. Only the booking's renter, only once it's
-// paid and has started (they've actually used the garage). Saving again edits the same review.
 const MAX_COMMENT = 500;
 app.put("/api/bookings/:id/review", requireAuth, route(async (req, res) => {
   const booking = await repo.getBooking(req.params.id);
@@ -788,8 +751,6 @@ app.put("/api/bookings/:id/review", requireAuth, route(async (req, res) => {
   res.json({ review: publicReview(review) });
 }));
 
-// Renter cancels. Paid and not started yet -> cancelled and refunded. Unpaid (e.g. the pay
-// sheet was closed) -> cancelled, which frees the slot. Paid and already started -> 409.
 app.post("/api/bookings/:id/cancel", requireAuth, route(async (req, res) => {
   const booking = await repo.getBooking(req.params.id);
   if (!booking) return res.status(404).json({ error: "Booking not found" });
@@ -812,9 +773,6 @@ app.post("/api/bookings/:id/cancel", requireAuth, route(async (req, res) => {
   res.json({ status: "cancelled", refund: refundedCents > 0, refunded_cents: refundedCents });
 }));
 
-// Renter leaves before the booking ends: it ends now and the rest of the time can be booked by
-// someone else. No refund: the time was paid for and held for them. After this the door no
-// longer opens for them.
 const MINUTE_MS = 60000;
 app.post("/api/bookings/:id/leave", requireAuth, route(async (req, res) => {
   const booking = await repo.getBooking(req.params.id);
@@ -825,7 +783,6 @@ app.post("/api/bookings/:id/leave", requireAuth, route(async (req, res) => {
   if (new Date(booking.starts_at) > now) return res.status(409).json({ error: "This booking hasn't started yet. Cancel it instead." });
   if (new Date(booking.ends_at) <= now) return res.status(409).json({ error: "This booking has already ended" });
 
-  // Whole minutes, so the next booking can start this same minute; never shorter than a minute
   const endsAt = new Date(Math.max(Math.floor(now / MINUTE_MS) * MINUTE_MS, new Date(booking.starts_at).getTime() + MINUTE_MS));
   const patch = { ends_at: endsAt.toISOString(), left_early_at: now.toISOString() };
   let updated;
@@ -833,14 +790,11 @@ app.post("/api/bookings/:id/leave", requireAuth, route(async (req, res) => {
     updated = await repo.updateBooking(booking.id, patch);
   } catch (e) {
     if (!missingColumn(e)) throw e;
-    updated = await repo.updateBooking(booking.id, { ends_at: patch.ends_at }); // works before the SQL, minus the "left early" mark
+    updated = await repo.updateBooking(booking.id, { ends_at: patch.ends_at });
   }
   res.json({ booking: updated });
 }));
 
-// ==========================================
-// Payments (mock by default: see payments/provider.js)
-// ==========================================
 async function ownPayment(req, res) {
   const payment = await repo.getPayment(req.params.id);
   if (!payment) {
@@ -854,9 +808,6 @@ async function ownPayment(req, res) {
   return payment;
 }
 
-// Body: { card_number?, wallet?: true, idempotency_key, action_confirmed? }
-// -> { status: "succeeded" | "declined" | "requires_action", message?, card_last4?, card_brand?, method? }
-// The card number is only passed to the provider to decide the outcome; it's never stored or logged.
 app.post("/api/payments/:id/confirm", requireAuth, route(async (req, res) => {
   const payment = await ownPayment(req, res);
   if (!payment) return;
@@ -888,9 +839,8 @@ app.get("/api/payments/:id", requireAuth, route(async (req, res) => {
   if (payment) res.json(paymentSummary(payment));
 }));
 
-// Host side: what the host earned from their garages (after the platform fee, refunds excluded)
 app.get("/api/host/earnings", requireAuth, route(async (req, res) => {
-  const garages = await repo.listGaragesByHost(req.user.id, { includeDeleted: true }); // deleted ones still earned
+  const garages = await repo.listGaragesByHost(req.user.id, { includeDeleted: true });
   const bookings = await repo.listBookingsForGarages(garages.map((g) => g.id));
   const pays = (await repo.listPaymentsForBookings(bookings.map((b) => b.id))).filter((p) => p.status === "succeeded");
   const bookingById = new Map(bookings.map((b) => [b.id, b]));
@@ -918,14 +868,9 @@ app.get("/api/host/earnings", requireAuth, route(async (req, res) => {
   });
 }));
 
-// ==========================================
-// Door: the shared contract with the ESP32 team
-// ==========================================
-// A command nobody picked up in this time is dropped, so a door never opens long after the tap
 const COMMAND_TIMEOUT_MS = 20000;
 const isStale = (c) => Date.now() - new Date(c.created_at).getTime() > COMMAND_TIMEOUT_MS;
 
-// App -> server. Only a renter with a paid booking that covers right now can open or close the door.
 const doorRoute = (action) => route(async (req, res) => {
   const garage = await repo.getGarage(req.params.id);
   if (!garage) return res.status(404).json({ error: "Garage not found" });
@@ -941,7 +886,6 @@ const doorRoute = (action) => route(async (req, res) => {
 app.post("/api/garages/:id/open", requireAuth, doorRoute("open"));
 app.post("/api/garages/:id/close", requireAuth, doorRoute("close"));
 
-// App polls this after tapping Open: { status: "queued" | "opened" | "error" }
 app.get("/api/commands/:id", requireAuth, route(async (req, res) => {
   let command = await repo.getCommand(req.params.id);
   if (!command || command.requested_by !== req.user.id) return res.status(404).json({ error: "Command not found" });
@@ -951,7 +895,6 @@ app.get("/api/commands/:id", requireAuth, route(async (req, res) => {
   res.json({ status: command.status, acked_at: command.acked_at, error: command.error });
 }));
 
-// ESP32 polls every ~1 s with header X-Device-Key -> { command_id, action: "open" | "close" } | {}
 app.get("/api/device/commands", requireDevice, route(async (req, res) => {
   const command = await repo.takeNextCommand(req.garage.id);
   if (!command) return res.json({});
@@ -962,14 +905,12 @@ app.get("/api/device/commands", requireDevice, route(async (req, res) => {
   res.json({ command_id: command.id, action: command.action });
 }));
 
-// ESP32 -> server: { command_id, status: "opened" | "error", error? }. "opened" means the command was
-// carried out, for "close" too (the stored status keeps the existing database check).
 app.post("/api/device/ack", requireDevice, route(async (req, res) => {
   const { command_id, status, error } = req.body || {};
   if (!["opened", "error"].includes(status)) return res.status(400).json({ error: "status must be opened or error" });
   const command = await repo.getCommand(command_id);
   if (!command || command.garage_id !== req.garage.id) return res.status(404).json({ error: "Command not found" });
-  if (command.status !== "queued") return res.json({ ok: true }); // already acked or expired
+  if (command.status !== "queued") return res.json({ ok: true });
 
   await repo.updateCommand(command.id, {
     status,
@@ -979,13 +920,8 @@ app.post("/api/device/ack", requireDevice, route(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// ==========================================
-// Garage photos (host side)
-// ==========================================
-// Body: { data: base64 JPEG/PNG/WebP, at most 5 MB } -> { url }. The app puts the URL in the
-// listing's image_url when the host saves. 30 uploads per user per hour.
 const PHOTO_LIMIT = 30;
-const photoUploads = new Map(); // user id -> upload times in the last hour
+const photoUploads = new Map();
 app.post(PHOTO_PATH, requireAuth, photoBody, route(async (req, res) => {
   const now = Date.now();
   const recent = (photoUploads.get(req.user.id) ?? []).filter((t) => now - t < 3600000);
@@ -1003,15 +939,14 @@ app.post(PHOTO_PATH, requireAuth, photoBody, route(async (req, res) => {
   res.status(201).json({ url });
 }));
 
-// The web app, when it's been built into dist/ (the Docker image does this). Unknown non-API
-// paths get index.html so Expo Router can handle deep links like /garage/g1.
+A.registerAdmin(app, { supabase, repo, requireAuth, route, deviceLastSeen });
+
 const WEB_DIR = path.join(__dirname, "..", "dist");
 if (fs.existsSync(path.join(WEB_DIR, "index.html"))) {
   app.use(express.static(WEB_DIR, { index: "index.html" }));
   app.get(/^(?!\/api\/|\/uploads\/).*/, (_req, res) => res.sendFile(path.join(WEB_DIR, "index.html")));
 }
 
-// A body over the limit, or JSON that doesn't parse: answer in JSON like every other error
 app.use((err, _req, res, _next) => {
   if (err.type === "entity.too.large") return res.status(413).json({ error: "That photo is too big. Pick a smaller one." });
   if (err.type === "entity.parse.failed") return res.status(400).json({ error: "Invalid JSON" });
