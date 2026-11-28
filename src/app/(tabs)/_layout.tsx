@@ -81,6 +81,7 @@ export default function TabsLayout() {
           },
         }}
       />
+      <Tabs.Screen name="profile" options={{ title: t("tabs.profile"), tabBarIcon: ({ focused }) => <TabIcon name="person" focused={focused} /> }} />
       <Tabs.Screen
         name="admin-tab"
         options={{ title: t("tabs.admin"), href: isAdmin ? undefined : null, tabBarIcon: ({ focused }) => <TabIcon name="shield-checkmark" focused={focused} /> }}
@@ -91,7 +92,6 @@ export default function TabsLayout() {
           },
         }}
       />
-      <Tabs.Screen name="profile" options={{ title: t("tabs.profile"), tabBarIcon: ({ focused }) => <TabIcon name="person" focused={focused} /> }} />
     </Tabs>
   );
 }
